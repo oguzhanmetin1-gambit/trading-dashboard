@@ -1,6 +1,7 @@
 import html
 import math
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -9,51 +10,11 @@ import streamlit as st
 import yfinance as yf
 from plotly.subplots import make_subplots
 
-DEFAULT_WATCHLIST = "EBS.VI, OMV.VI, VER.VI, VOE.VI, AAPL, MSFT, NVDA"
+from signals import analyze, backtest, de, signal
 
-
-def rsi(close, n=14):
-    delta = close.diff()
-    up = delta.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
-    down = (-delta.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
-    return 100 - 100 / (1 + up / down)
-
-
-def analyze(df):
-    c = df["Close"].dropna()
-    if len(c) < 60:
-        return None
-    sma50 = c.rolling(50).mean()
-    sma200 = c.rolling(200).mean()
-    r = rsi(c)
-    p = float(c.iloc[-1])
-    return {
-        "close": c, "sma50": sma50, "sma200": sma200, "rsi_series": r,
-        "price": p,
-        "day": (p / float(c.iloc[-2]) - 1) * 100,
-        "rsi": float(r.iloc[-1]),
-        "s50": float(sma50.iloc[-1]),
-        "s200": float(sma200.iloc[-1]) if pd.notna(sma200.iloc[-1]) else None,
-    }
-
-
-def signal(a):
-    p, s50, s200, r = a["price"], a["s50"], a["s200"], a["rsi"]
-    if s200 is None:
-        return "🟡", "Zu wenig Historie für den 200-Tage-Trend"
-    uptrend = p > s200 and s50 > s200
-    near50 = abs(p / s50 - 1) <= 0.03
-    if r >= 70:
-        return "🔴", "Überkauft – nicht hinterherlaufen, abwarten"
-    if r <= 30:
-        if uptrend:
-            return "🟢", "Überverkauft im Aufwärtstrend – Einstieg beobachten"
-        return "🟡", "Überverkauft, aber Trend schwach – Vorsicht"
-    if uptrend and near50 and 40 <= r <= 60:
-        return "🟢", "Rücksetzer im Aufwärtstrend – möglicher Einstieg"
-    if uptrend:
-        return "🟡", "Aufwärtstrend, aber kein klarer Einstieg"
-    return "🔴", "Abwärtstrend – abwarten"
+_wl = Path(__file__).with_name("watchlist.txt")
+DEFAULT_WATCHLIST = (_wl.read_text().strip() if _wl.exists()
+                     else "EBS.VI, OMV.VI, VER.VI, VOE.VI, AAPL, MSFT, NVDA")
 
 
 # --- UI ---
@@ -87,6 +48,12 @@ h2.sec{font-size:1.15rem;font-weight:800;margin:1.6rem 0 .6rem;padding:0;color:#
 .chg{font-size:.9rem;font-weight:700;font-variant-numeric:tabular-nums}
 .chg.up{color:#1F8A5B}.chg.dn{color:#C2453D}
 .sp{width:120px;height:36px}
+table.bt{width:100%;border-collapse:collapse;font-size:.9rem;background:#fff;border:1px solid #DDE2E8;border-radius:12px}
+table.bt th{text-align:right;font-weight:800;padding:10px 12px;border-bottom:1px solid #DDE2E8}
+table.bt th:first-child,table.bt td:first-child{text-align:left}
+table.bt td{text-align:right;padding:8px 12px;border-bottom:1px solid #EEF1F4;font-variant-numeric:tabular-nums}
+table.bt tr.cmp td{color:#5B6577}
+p.vd{font-size:.9rem;line-height:1.45;margin:.5rem 0 0}
 .px small{font-size:.8rem;font-weight:700;color:#5B6577;margin-left:5px}
 .rsi{display:flex;align-items:center;gap:10px}
 .bar{position:relative;flex:1;height:8px;border-radius:4px;background:linear-gradient(90deg,#CFEBDD 0 30%,#E6EAF0 30% 70%,#F3D3CF 70% 100%)}
@@ -105,11 +72,6 @@ PILL = {"🟢": ("g", "Einstieg prüfen"), "🟡": ("y", "Beobachten"),
 RANK = {"🟢": 0, "🟡": 1, "🔴": 2, "⚪": 3}
 
 
-def de(x, d=2):
-    s = f"{x:,.{d}f}"
-    return s.replace(",", "X").replace(".", ",").replace("X", ".")
-
-
 @st.cache_data(ttl=900, show_spinner=False)
 def load(ticker):
     tk = yf.Ticker(ticker)
@@ -119,6 +81,11 @@ def load(ticker):
     except Exception:
         cur = ""
     return df, cur
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_long(ticker):
+    return yf.Ticker(ticker).history(period="10y", auto_adjust=True)
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -233,6 +200,52 @@ if valid:
     sel = st.selectbox("Titel", valid, label_visibility="collapsed")
     a = data[sel]
     st.plotly_chart(chart(a), width="stretch", config={"displayModeBar": False})
+
+    st.markdown('<h2 class="sec">Backtest</h2>', unsafe_allow_html=True)
+    if st.toggle("Wie gut waren grüne Signale bei dieser Aktie früher?"):
+        try:
+            bt = backtest(load_long(sel))
+        except Exception:
+            bt = None
+        if not bt:
+            st.write("Für diesen Titel liegen nicht genug Daten vor.")
+        else:
+            def pc(x, sign=False):
+                return "–" if x is None else f"{'+' if sign and x >= 0 else ''}{de(x * 100, 1)} %"
+            S = bt["stats"]
+            cols = {20: "1 Monat", 60: "3 Monate"}
+            rows = [("Signale", lambda x: str(x["n"])),
+                    ("Trefferquote", lambda x: pc(x["hit"])),
+                    ("Ø Ergebnis", lambda x: pc(x["avg"], True)),
+                    ("Median", lambda x: pc(x["median"], True)),
+                    ("Ø größter Rücksetzer", lambda x: pc(x["dip"], True))]
+            cmp_rows = [("Vergleich: Ø jeder Tag", lambda x: pc(x["base_avg"], True)),
+                        ("Vergleich: Trefferquote", lambda x: pc(x["base_hit"]))]
+            tbl = "<table class='bt'><tr><th></th>" + "".join(f"<th>{c}</th>" for c in cols.values()) + "</tr>"
+            for name, f in rows:
+                tbl += f"<tr><td>{name}</td>" + "".join(f"<td>{f(S[h])}</td>" for h in cols) + "</tr>"
+            for name, f in cmp_rows:
+                tbl += f"<tr class='cmp'><td>{name}</td>" + "".join(f"<td>{f(S[h])}</td>" for h in cols) + "</tr>"
+            st.markdown(tbl + "</table>", unsafe_allow_html=True)
+            for h in cols:
+                label = {20: "1 Monat", 60: "3 Monaten"}[h]
+                x = S[h]
+                if x["n"] < 10:
+                    v = f"Nach {label}: nur {x['n']} Signale, das reicht nicht für eine belastbare Aussage."
+                else:
+                    edge = x["avg"] - x["base_avg"]
+                    if edge > 0.01 and x["hit"] >= x["base_hit"]:
+                        v = (f"Nach {label}: im Schnitt {de(edge * 100, 1)} Prozentpunkte besser "
+                             f"als ein zufälliger Einstieg.")
+                    elif edge < -0.01:
+                        v = (f"Nach {label}: im Schnitt {de(-edge * 100, 1)} Prozentpunkte schlechter "
+                             f"als ein zufälliger Einstieg.")
+                    else:
+                        v = f"Nach {label}: kein klarer Unterschied zu einem zufälligen Einstieg."
+                st.markdown(f'<p class="vd">{html.escape(v)}</p>', unsafe_allow_html=True)
+            st.caption(f"Grundlage: etwa {bt['years']:.0f} Jahre Kursdaten. Einstieg zum Eröffnungskurs "
+                       "am Tag nach dem Signal, Gebühren und Steuern nicht eingerechnet. "
+                       "Die Vergangenheit ist keine Garantie für die Zukunft.")
 
     with st.expander("Positionsgröße berechnen"):
         c1, c2, c3 = st.columns(3)
