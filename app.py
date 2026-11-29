@@ -87,6 +87,7 @@ h2.sec{font-size:1.15rem;font-weight:800;margin:1.6rem 0 .6rem;padding:0;color:#
 .chg{font-size:.9rem;font-weight:700;font-variant-numeric:tabular-nums}
 .chg.up{color:#1F8A5B}.chg.dn{color:#C2453D}
 .sp{width:120px;height:36px}
+.px small{font-size:.8rem;font-weight:700;color:#5B6577;margin-left:5px}
 .rsi{display:flex;align-items:center;gap:10px}
 .bar{position:relative;flex:1;height:8px;border-radius:4px;background:linear-gradient(90deg,#CFEBDD 0 30%,#E6EAF0 30% 70%,#F3D3CF 70% 100%)}
 .bar i{position:absolute;top:-3px;width:4px;height:14px;border-radius:2px;background:#14213D;transform:translateX(-50%)}
@@ -111,7 +112,13 @@ def de(x, d=2):
 
 @st.cache_data(ttl=900, show_spinner=False)
 def load(ticker):
-    return yf.Ticker(ticker).history(period="2y", auto_adjust=True)
+    tk = yf.Ticker(ticker)
+    df = tk.history(period="2y", auto_adjust=True)
+    try:
+        cur = (tk.history_metadata or {}).get("currency", "") or ""
+    except Exception:
+        cur = ""
+    return df, cur
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -154,7 +161,7 @@ def card(t, a):
     pos = min(max(a["rsi"], 0), 100)
     return (f'<div class="card {cls}"><div class="top"><span class="tk">{t}</span>'
             f'<span class="pill {cls}">{label}</span></div>'
-            f'<div class="mid"><div><div class="px">{de(a["price"])}</div>'
+            f'<div class="mid"><div><div class="px">{de(a["price"])}<small>{html.escape(a.get("cur", ""))}</small></div>'
             f'<div class="chg {"up" if up else "dn"}">{"+" if up else ""}{de(a["day"])} %</div></div>'
             f'{spark(a["close"])}</div>'
             f'<div class="rsi"><div class="bar"><i style="left:{pos:.0f}%"></i></div>'
@@ -194,7 +201,10 @@ tickers = list(dict.fromkeys(t.strip().upper() for t in wl.split(",") if t.strip
 data = {}
 for t in tickers:
     try:
-        data[t] = analyze(load(t))
+        df, cur = load(t)
+        data[t] = analyze(df)
+        if data[t]:
+            data[t]["cur"] = cur
     except Exception:
         data[t] = None
 
@@ -226,9 +236,12 @@ if valid:
 
     with st.expander("Positionsgröße berechnen"):
         c1, c2, c3 = st.columns(3)
-        cap = c1.number_input("Budget", 100.0, 1_000_000.0, 1000.0, 100.0)
+        cur = a.get("cur", "")
+        cap = c1.number_input(f"Budget in {cur}" if cur else "Budget", 100.0, 1_000_000.0, 1000.0, 100.0)
         risk = c2.number_input("Risiko pro Trade in %", 0.1, 10.0, 1.0, 0.1)
         stop = c3.number_input("Stop-Loss in % unter Kurs", 1.0, 50.0, 8.0, 0.5)
+        if cur:
+            st.caption(f"Ohne Umrechnung: Budget und Kurs gelten in {cur}, der Währung dieser Aktie.")
         shares = max(min(math.floor(cap * risk / 100 / (a["price"] * stop / 100)),
                          math.floor(cap / a["price"])), 0)
         st.write(f"**{shares} Stück** bei Kurs {de(a['price'])}. Stop bei "
